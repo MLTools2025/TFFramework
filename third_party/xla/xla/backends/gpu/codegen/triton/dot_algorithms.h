@@ -34,6 +34,16 @@ struct DotOperands {
   ::mlir::Value accumulator;
 };
 
+// Carries named `Value`s corresponding to `scaled-dot` operands. This includes
+// an accumulator and their respective scaling factors.
+struct ScaledDotOperands {
+  ::mlir::Value lhs;
+  ::mlir::Value lhs_scale;
+  ::mlir::Value rhs;
+  ::mlir::Value rhs_scale;
+  ::mlir::Value accumulator;
+};
+
 // Returns the type to use for accumulation for the given `dot` instruction.
 // This also handles the case where the algorithm is `ALG_UNSET`.
 absl::StatusOr<::mlir::Type> GetDotAccumulatorType(
@@ -45,6 +55,13 @@ absl::StatusOr<::mlir::Type> GetDotAccumulatorType(
 absl::StatusOr<::mlir::Value> EmitSingleTileDot(EmitterLocOpBuilder b,
                                                 const HloDotInstruction& dot,
                                                 DotOperands dot_operands);
+
+// Emits a single-tile scaled-dot, considering the given `scaled-dot`
+// instruction's algorithm and operand precisions. Raises an
+// `UnimplementedError` if the algorithm is not supported.
+absl::StatusOr<::mlir::Value> EmitSingleTileScaledDot(
+    EmitterLocOpBuilder b, const HloScaledDotInstruction& scaled_dot,
+    ScaledDotOperands dot_operands);
 
 }  // namespace triton
 }  // namespace gpu
