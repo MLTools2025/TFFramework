@@ -22,7 +22,9 @@ include "mlir/IR/OpAsmInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td" // Pure
 include "mlir/Interfaces/InferTypeOpInterface.td" // SameOperandsAndResultType
 include "mlir/Interfaces/ViewLikeInterface.td" // OffsetSizeAndStrideOpInterface
+include "xla/backends/gpu/codegen/triton/ir/triton_xla_attrs.td"
 include "xla/backends/gpu/codegen/triton/ir/triton_xla_dialect.td"
+include "triton/Dialect/Triton/IR/TritonAttrDefs.td" // TT_MemSemanticAttr, TT_MemSyncScopeAttr
 include "triton/Dialect/Triton/IR/TritonInterfaces.td"
 include "triton/Dialect/Triton/IR/TritonOpInterfaces.td"
 include "triton/Dialect/Triton/IR/TritonTypes.td"
@@ -196,6 +198,93 @@ def TTXLA_SqueezeDimsOp : TTXLA_Op<"squeeze_dims", [
     let arguments = (ins TT_Tensor:$src, I32Attr:$axis);
     let results = (outs TT_Tensor:$result);
     let assemblyFormat = "$src attr-dict `:` type($src) `->` type($result)";
+}
+
+def TTXLA_GetTidOp : TTXLA_Op<"get_tid", [Pure]> {
+  let summary = "Get the thread ID within a triton kernel.";
+  let description = [{
+    This operation returns the thread ID within a kernel.
+    Only the X dimension is supported. The result is a 32-bit
+    integer which in CUDA terms is threadIdx.x.
+  }];
+  let arguments = (ins);
+  let results = (outs I32:$result);
+  let assemblyFormat = "attr-dict `:` functional-type(operands, $result)";
+}
+
+def TTXLA_AtomicWriteOp : TTXLA_Op<"atomic_write", []> {
+  let summary = "Atomically writes u32 value(s) to memory location(s).";
+
+  let description = [{
+      Atomically stores u32 value(s) to the memory location(s) specified by
+      $ptr. The memory ordering guarantees are specified by the
+      $mem_sync_(scope|semantic) attribute.
+
+      Internally this operation expands into st.global.<scope>.<semantic>.u32
+  }];
+
+  let arguments = (ins
+    Arg<TT_PtrLike, "",
+      [MemWrite<Resource<"::mlir::triton::GlobalMemory">>]>:$ptr,
+    TT_I32Like:$value,
+    Optional<TT_BoolLike>:$mask,
+    TT_MemSyncScopeAttr:$mem_sync_scope,
+    TT_MemSemanticAttr:$mem_sync_semantic
+  );
+
+  // An atomic write has no results.
+  let results = (outs);
+
+  // We keep the mem_sync_scope and mem_sync_semantic attributes in the
+  // assembly format to allow parsing them from strings.
+  // The alternative through attr-dict makes the string form look like:
+  // { mem_sync_scope = 1, mem_sync_semantic = 3 } which is not very readable.
+  let assemblyFormat = [{
+    $mem_sync_scope `,` $mem_sync_semantic `,`
+    $ptr `,` $value (`,` $mask^) ? attr-dict `:`
+    functional-type(operands, results)
+  }];
+}
+
+// NB: MemoryWrite is a workaround to prevent this op from being cleaned up
+// during dead code elimination.
+def TTXLA_AtomicSpinWaitOp : TTXLA_Op<"atomic_spin_wait",
+  [MemoryEffects<[MemWrite]>]> {
+    let summary = "Spin-wait for a condition to become true.";
+
+    let description = [{
+        Atomically loads u32 value(s) from the memory location(s) specified by
+        $ptr. The memory ordering guarantees are specified by the
+        $mem_sync_(scope|semantic) attributes.
+
+        The loaded value is compared to $expected using the $comparator.
+        As long as the comparison returns true, the spin-wait loop continues.
+        If the comparison returns false, the spin-wait loop is terminated.
+
+        Internally this operation expands into ld.global.<semantic>.<scope>.u32
+        and a labelled loop.
+    }];
+
+    let arguments = (ins
+      Arg<TT_PtrLike,
+        "",
+        [MemRead<Resource<"::mlir::triton::GlobalMemory">>]>:$ptr,
+      TT_I32Like:$expected,
+      Optional<TT_BoolLike>:$mask,
+      TT_MemSyncScopeAttr:$mem_sync_scope,
+      TT_MemSemanticAttr:$mem_sync_semantic,
+      TTXLA_ComparatorAttr:$comparator
+    );
+
+    let results = (outs);
+
+    // See comment on TTXLA_AtomicWriteOp for why we explicitly add the mem sync
+    // attributes to the assembly format.
+    let assemblyFormat = [{
+      $mem_sync_scope `,` $mem_sync_semantic `,`
+      $ptr `,` $comparator `,` $expected (`,` $mask^) ?  attr-dict `:`
+      functional-type(operands, results)
+    }];
 }
 
 #endif // XLA_BACKENDS_GPU_CODEGEN_TRITON_IR_TRITON_XLA_OPS_TD_
