@@ -63,6 +63,7 @@ bool IsTritonSupportedDataType(PrimitiveType type,
       return true;
     case F8E5M2:
     case F8E4M3FN:
+    case F8E8M0FNU:
       return std::holds_alternative<se::CudaComputeCapability>(gpu_version);
     case BF16:
       return std::holds_alternative<se::CudaComputeCapability>(gpu_version) ||
@@ -520,6 +521,7 @@ CodegenDecision IsSupportedFusion(const HloFusionInstruction& hlo,
   const HloInstruction* user = hlo.users().front();
   switch (user->opcode()) {
     case HloOpcode::kDot:
+    case HloOpcode::kScaledDot:
     case HloOpcode::kConcatenate:
       break;
     default:
@@ -574,7 +576,9 @@ CodegenDecision IsTritonSupportedInstructionImpl(
   bool output_type_is_supported = IsTritonSupportedDataType(type, gpu_version);
 
   if (!output_type_is_supported) {
-    return CodegenDecision::Forbid("Unsupported output data type.");
+    return CodegenDecision::Forbid(
+        absl::StrCat("Unsupported output data type ",
+                     primitive_util::LowercasePrimitiveTypeName(type)));
   }
 
   bool input_types_are_supported =

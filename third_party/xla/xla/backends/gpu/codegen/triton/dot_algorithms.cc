@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/tensor_float_32_utils.h"
+#include "third_party/triton/include/triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace xla {
@@ -126,6 +127,13 @@ std::vector<Value> SplitF32(EmitterLocOpBuilder b, Value input,
     split_inputs.push_back(input_as_bf16);
   }
   return split_inputs;
+}
+
+Value ScaledDot(EmitterLocOpBuilder b, ScaledDotOperands& operands) {
+  return b.create<ttir::DotScaledOp>(
+      operands.accumulator.getType(), operands.lhs, operands.rhs,
+      operands.accumulator, operands.lhs_scale, operands.rhs_scale,
+      ttir::ScaleDotElemType::E4M3, ttir::ScaleDotElemType::E4M3, true);
 }
 
 Value IEEEDot(EmitterLocOpBuilder b, Value lhs, Value rhs, Value acc) {
@@ -486,6 +494,12 @@ absl::StatusOr<Value> EmitSingleTileDot(EmitterLocOpBuilder b,
   }
 
   return result;
+}
+
+absl::StatusOr<Value> EmitSingleTileScaledDot(
+    EmitterLocOpBuilder b, const HloScaledDotInstruction& scaled_dot,
+    ScaledDotOperands dot_operands) {
+  return ScaledDot(b, dot_operands);
 }
 
 }  // namespace triton
