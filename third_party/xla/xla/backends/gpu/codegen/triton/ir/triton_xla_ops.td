@@ -22,7 +22,9 @@ include "mlir/IR/OpAsmInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td" // Pure
 include "mlir/Interfaces/InferTypeOpInterface.td" // SameOperandsAndResultType
 include "mlir/Interfaces/ViewLikeInterface.td" // OffsetSizeAndStrideOpInterface
+include "xla/backends/gpu/codegen/triton/ir/triton_xla_attrs.td"
 include "xla/backends/gpu/codegen/triton/ir/triton_xla_dialect.td"
+include "triton/Dialect/Triton/IR/TritonAttrDefs.td" // TT_MemSemanticAttr, TT_MemSyncScopeAttr
 include "triton/Dialect/Triton/IR/TritonInterfaces.td"
 include "triton/Dialect/Triton/IR/TritonOpInterfaces.td"
 include "triton/Dialect/Triton/IR/TritonTypes.td"
@@ -196,6 +198,143 @@ def TTXLA_SqueezeDimsOp : TTXLA_Op<"squeeze_dims", [
     let arguments = (ins TT_Tensor:$src, I32Attr:$axis);
     let results = (outs TT_Tensor:$result);
     let assemblyFormat = "$src attr-dict `:` type($src) `->` type($result)";
+}
+
+def TTXLA_GetTidOp : TTXLA_Op<"get_tid", [Pure]> {
+  let summary = "Get the thread ID within a triton kernel.";
+  let description = [{
+    This operation returns the thread ID within a kernel.
+    Only the X dimension is supported. The result is a 32-bit
+    integer which in CUDA terms is threadIdx.x.
+  }];
+  let arguments = (ins);
+  let results = (outs I32:$result);
+  let assemblyFormat = "attr-dict `:` functional-type(operands, $result)";
+}
+
+def TTXLA_AtomicWriteOp : TTXLA_Op<"atomic_write", []> {
+  let summary = "Atomically writes u32 value(s) to memory location(s).";
+
+  let description = [{
+      Atomically stores u32 value(s) to the memory location(s) specified by
+      $ptr. The memory ordering guarantees are specified by the
+      $mem_sync_(scope|semantic) attribute.
+
+      Internally this operation expands into st.global.<scope>.<semantic>.u32
+  }];
+
+  let arguments = (ins
+    Arg<TT_PtrLike, "",
+      [MemWrite<Resource<"::mlir::triton::GlobalMemory">>]>:$ptr,
+    TT_I32Like:$value,
+    Optional<TT_BoolLike>:$mask,
+    TT_MemSyncScopeAttr:$mem_sync_scope,
+    TT_MemSemanticAttr:$mem_sync_semantic
+  );
+
+  // An atomic write has no results.
+  let results = (outs);
+
+  // We keep the mem_sync_scope and mem_sync_semantic attributes in the
+  // assembly format to allow parsing them from strings.
+  // The alternative through attr-dict makes the string form look like:
+  // { mem_sync_scope = 1, mem_sync_semantic = 3 } which is not very readable.
+  let assemblyFormat = [{
+    $mem_sync_scope `,` $mem_sync_semantic `,`
+    $ptr `,` $value (`,` $mask^) ? attr-dict `:`
+    functional-type(operands, results)
+  }];
+}
+
+// NB: MemoryWrite is a workaround to prevent this op from being cleaned up
+// during dead code elimination.
+def TTXLA_AtomicSpinWaitOp : TTXLA_Op<"atomic_spin_wait",
+  [MemoryEffects<[MemWrite]>]> {
+    let summary = "Spin-wait for a condition to become true.";
+
+    let description = [{
+        Atomically loads u32 value(s) from the memory location(s) specified by
+        $ptr. The memory ordering guarantees are specified by the
+        $mem_sync_(scope|semantic) attributes.
+
+        The loaded value is compared to $expected using the $comparator.
+        As long as the comparison returns true, the spin-wait loop continues.
+        If the comparison returns false, the spin-wait loop is terminated.
+
+        Internally this operation expands into ld.global.<semantic>.<scope>.u32
+        and a labelled loop.
+    }];
+
+    let arguments = (ins
+      Arg<TT_PtrLike,
+        "",
+        [MemRead<Resource<"::mlir::triton::GlobalMemory">>]>:$ptr,
+      TT_I32Like:$expected,
+      Optional<TT_BoolLike>:$mask,
+      TT_MemSyncScopeAttr:$mem_sync_scope,
+      TT_MemSemanticAttr:$mem_sync_semantic,
+      TTXLA_ComparatorAttr:$comparator
+    );
+
+    let results = (outs);
+
+    // See comment on TTXLA_AtomicWriteOp for why we explicitly add the mem sync
+    // attributes to the assembly format.
+    let assemblyFormat = [{
+      $mem_sync_scope `,` $mem_sync_semantic `,`
+      $ptr `,` $comparator `,` $expected (`,` $mask^) ?  attr-dict `:`
+      functional-type(operands, results)
+    }];
+}
+
+def TTXLA_BlockBarrierOp : TTXLA_Op<"block_barrier", []> {
+  let summary = "A block-level barrier for inter-GPU synchronization.";
+
+  let description = [{
+    This operation implements a block-level barrier between multiple GPUs.
+    It takes a pointer of pointers to signal buffers (one from each
+    participating GPU), the rank of the current device, and a signal value to
+    write/wait for. The signal values on consequent calls to this operation must
+    increase monotonically for the same signal buffers pointer.
+
+    The synchronization logic is as follows:
+    1. Each GPU (identified by `device_rank`) writes the `signal` value to an
+       index `blockId * world_size + device_rank` in *every* buffer provided in
+       `$signal_buffers`.
+    2. After writing, GPU `r` polls its own buffer (`$signal_buffers[r]`).
+    3. It waits until the values at locations corresponding to all other ranks
+       (i.e., `blockId * world_size + [0..world_size)` are greater than or equal
+       to the `signal` value.
+    4. When the wait is over, all GPUs working on the same `blockId` have
+       successfully synchronized.
+
+    Using this a GPU can only be at most 1 block ahead of the other GPUs.
+    ```
+
+    Internally, this operation uses TTXLA_Atomic(Write|SpinWait)Op on signal
+    buffers to synchronize all participating GPUs.
+  }];
+
+  let arguments = (ins
+    // Pointers of signal buffers (one from each participating GPU).
+    TT_PtrOf<[TT_PtrOf<[I32]>]>:$signal_buffers,
+    // The rank of the current device.
+    I32:$device_rank,
+    // The signal value to write/wait for.
+    I32:$signal_value,
+    // The number of devices participating in the barrier.
+    // The length of the first dimension of the signal buffers should be the
+    // same as this value.
+    I32Attr:$world_size
+  );
+
+  // This is a barrier op and produces no results.
+  let results = (outs);
+
+  let assemblyFormat = [{
+    $signal_buffers `,` $device_rank `,` $signal_value `,` attr-dict `:`
+    functional-type(operands, results)
+  }];
 }
 
 #endif // XLA_BACKENDS_GPU_CODEGEN_TRITON_IR_TRITON_XLA_OPS_TD_
